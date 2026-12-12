@@ -22,6 +22,7 @@
      - 支持「仅为我安装」（无需管理员权限，公司/实验室电脑也能装）或「为所有用户安装」，可选创建桌面快捷方式与开机自启。
    - **绿色免安装版**：[`GogaPet-Windows-Portable.zip`](https://github.com/zhx-ic/goga-pet/releases/latest/download/GogaPet-Windows-Portable.zip)
      - 解压后双击 `GogaPet.exe` 即可运行，配置保存在同目录 `config/` 文件夹中。
+   - 安装版配置保存在 `%LOCALAPPDATA%\GogaPet\config`，避免系统级安装目录不可写。
 2. 首次运行如果被 Windows SmartScreen 拦截，点击 **「更多信息 → 仍要运行」** 即可。
 
 ### 方式二：从源码运行（Python 3.10+，Windows）
@@ -112,7 +113,9 @@ goga-pet/
 ├── scripts/                    # 视频精细抠图与透明 WebP 动画生成脚本
 ├── packaging/
 │   ├── build.ps1               # PyInstaller 打包与压缩脚本
+│   ├── repair_qt_runtime.py    # 补齐 Conda 版 Qt 的运行时依赖
 │   └── installer.iss           # Inno Setup Windows 安装包脚本
+├── tests/                      # 核心路径、计时和资源加载回归测试
 ├── docs/                       # GitHub Pages 静态交互式下载展示页
 └── .github/workflows/
     ├── release.yml             # Tag 触发自动构建 Windows Release
