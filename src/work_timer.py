@@ -24,12 +24,15 @@ from typing import Any
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTime, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QStyle,
     QTimeEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -40,6 +43,21 @@ def _format_hms(total_seconds: int) -> str:
     h, rem = divmod(total_seconds, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def reset_stale_daily_session(
+    settings: dict[str, Any], today: str | None = None
+) -> bool:
+    """Reset a focus session once the calendar day changes."""
+    today = today or datetime.date.today().isoformat()
+    if settings.get("work_start_date") == today:
+        return False
+
+    settings["work_start_ts"] = None
+    settings["work_accum_sec"] = 0.0
+    settings["work_paused"] = False
+    settings["work_start_date"] = today
+    return True
 
 
 class CuteSunMoonIcon(QWidget):
@@ -207,12 +225,7 @@ class WorkTimerCard(QWidget):
         self._settings.setdefault("off_work_time", "18:00")
 
         # Reset stale work session from a previous day
-        today = datetime.date.today().isoformat()
-        if self._settings.get("work_start_date") != today:
-            self._settings["work_start_ts"] = None
-            self._settings["work_accum_sec"] = 0.0
-            self._settings["work_paused"] = False
-            self._settings["work_start_date"] = today
+        reset_stale_daily_session(self._settings)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 16, 16, 18)
@@ -279,9 +292,36 @@ class WorkTimerCard(QWidget):
         self.time_edit = QTimeEdit(self.picker_bar)
         self.time_edit.setObjectName("TimePicker")
         self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.time_edit.setMinimumWidth(76)
         hh, mm = self._parse_off_time(str(self._settings.get("off_work_time", "18:00")))
         self.time_edit.setTime(QTime(hh, mm))
         self.time_edit.timeChanged.connect(self._on_off_time_changed)
+
+        step_col = QVBoxLayout()
+        step_col.setContentsMargins(0, 0, 0, 0)
+        step_col.setSpacing(1)
+        self.time_up_btn = QToolButton(self.picker_bar)
+        self.time_up_btn.setObjectName("TimeStepBtn")
+        self.time_up_btn.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowUp)
+        )
+        self.time_up_btn.setToolTip("增加一分钟")
+        self.time_up_btn.setFixedSize(22, 17)
+        self.time_up_btn.setAutoRepeat(True)
+        self.time_up_btn.clicked.connect(lambda: self._step_off_time(1))
+        self.time_down_btn = QToolButton(self.picker_bar)
+        self.time_down_btn.setObjectName("TimeStepBtn")
+        self.time_down_btn.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_ArrowDown)
+        )
+        self.time_down_btn.setToolTip("减少一分钟")
+        self.time_down_btn.setFixedSize(22, 17)
+        self.time_down_btn.setAutoRepeat(True)
+        self.time_down_btn.clicked.connect(lambda: self._step_off_time(-1))
+        step_col.addWidget(self.time_up_btn)
+        step_col.addWidget(self.time_down_btn)
+
         pl_ok = QPushButton("完成", self.picker_bar)
         pl_ok.setObjectName("PickerDoneBtn")
         pl_ok.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -289,6 +329,7 @@ class WorkTimerCard(QWidget):
         pl.addWidget(pl_lbl)
         pl.addStretch()
         pl.addWidget(self.time_edit)
+        pl.addLayout(step_col)
         pl.addWidget(pl_ok)
         self.picker_bar.setVisible(False)
         root.addWidget(self.picker_bar)
@@ -462,6 +503,15 @@ class WorkTimerCard(QWidget):
                 border-radius: 9px;
                 padding: 3px 8px;
             }
+            #TimeStepBtn {
+                border: 1px solid #F5CCC6;
+                border-radius: 5px;
+                background: #FFFFFF;
+                padding: 1px;
+            }
+            #TimeStepBtn:hover {
+                background: #F8E1DB;
+            }
             #PickerDoneBtn {
                 font-family: "Microsoft YaHei UI", "YouYuan";
                 font-size: 12px;
@@ -508,6 +558,9 @@ class WorkTimerCard(QWidget):
             return
         self.picker_bar.setVisible(not self.picker_bar.isVisible())
         self.adjustSize()
+
+    def _step_off_time(self, minutes: int) -> None:
+        self.time_edit.setTime(self.time_edit.time().addSecs(minutes * 60))
 
     def set_mode(self, mode: str, save: bool = True) -> None:
         if mode not in ("elapsed", "countdown"):
@@ -584,6 +637,9 @@ class WorkTimerCard(QWidget):
             self.time_lbl.style().polish(self.time_lbl)
 
     def _refresh_display(self) -> None:
+        if reset_stale_daily_session(self._settings):
+            self.settings_dirty.emit()
+
         mode = self._settings.get("timer_mode", "elapsed")
         if mode == "elapsed":
             self._set_off_work_reached(False)

@@ -24,8 +24,6 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-import cv2
-import numpy as np
 from PIL import Image
 from PyQt6.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -56,12 +54,55 @@ from PyQt6.QtWidgets import (
 from .todo_dialog import TodoWindow
 from .work_timer import WorkTimerCard
 
+PORTABLE_MARKER = "portable.mode"
+
+
+def resolve_data_dir(
+    *,
+    frozen: bool,
+    executable: str,
+    repo_root: str,
+    environ: dict[str, str],
+    portable_marker_exists: bool,
+) -> str:
+    """Choose a writable data directory for source, portable, and installed builds."""
+    if not frozen:
+        return repo_root
+
+    override = environ.get("GOGAPET_DATA_DIR")
+    if override:
+        return os.path.abspath(os.path.expandvars(os.path.expanduser(override)))
+
+    executable_dir = os.path.dirname(os.path.abspath(executable))
+    if portable_marker_exists:
+        return executable_dir
+
+    local_app_data = environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return os.path.join(local_app_data, "GogaPet")
+    return executable_dir
+
+
 if getattr(sys, "frozen", False):
     RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-    DATA_DIR = os.path.dirname(sys.executable)
+    DATA_DIR = resolve_data_dir(
+        frozen=True,
+        executable=sys.executable,
+        repo_root=os.path.dirname(sys.executable),
+        environ=os.environ,
+        portable_marker_exists=os.path.isfile(
+            os.path.join(os.path.dirname(sys.executable), PORTABLE_MARKER)
+        ),
+    )
 else:
     RESOURCE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    DATA_DIR = RESOURCE_DIR
+    DATA_DIR = resolve_data_dir(
+        frozen=False,
+        executable=sys.executable,
+        repo_root=RESOURCE_DIR,
+        environ=os.environ,
+        portable_marker_exists=False,
+    )
 
 BASE_DIR = RESOURCE_DIR
 SKINS_DIR = os.path.join(RESOURCE_DIR, "assets", "skins")
@@ -280,38 +321,39 @@ def save_settings(settings: dict[str, Any]) -> None:
         pass
 
 
-def _rgba_to_premult(rgba: np.ndarray) -> np.ndarray:
-    """Fast integer premultiplication (avoids slow float32 allocations on startup)."""
-    out = rgba.copy()
-    a16 = rgba[:, :, 3:4].astype(np.uint16)
-    out[:, :, :3] = ((rgba[:, :, :3].astype(np.uint16) * a16 + 127) // 255).astype(np.uint8)
-    return out
+def _to_qimage(image: Image.Image, target_size: int | None = None) -> QImage:
+    image = image.convert("RGBA")
+    if target_size and max(image.size) > target_size:
+        scale = target_size / max(image.size)
+        resized = (
+            max(1, round(image.width * scale)),
+            max(1, round(image.height * scale)),
+        )
+        image = image.resize(resized, Image.Resampling.LANCZOS)
+
+    width, height = image.size
+    raw = image.tobytes("raw", "RGBA")
+    qimage = QImage(raw, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
+    return qimage.convertToFormat(QImage.Format.Format_RGBA8888_Premultiplied)
 
 
-def _arrays_to_pixmaps(arrays: list[np.ndarray]) -> list[QPixmap]:
-    pms: list[QPixmap] = []
-    for arr in arrays:
-        h, w = arr.shape[:2]
-        qimg = QImage(arr.data, w, h, w * 4, QImage.Format.Format_RGBA8888_Premultiplied)
-        pms.append(QPixmap.fromImage(qimg))
-    return pms
+def _images_to_pixmaps(images: list[QImage]) -> list[QPixmap]:
+    return [QPixmap.fromImage(image) for image in images]
 
 
-def load_single_poster(path: str) -> tuple[list[QPixmap], list[np.ndarray]]:
-    im = Image.open(path).convert("RGBA")
-    arr = _rgba_to_premult(np.array(im, dtype=np.uint8))
-    return _arrays_to_pixmaps([arr]), [arr]
+def load_single_poster(path: str, target_size: int | None = None) -> list[QPixmap]:
+    with Image.open(path) as image:
+        return _images_to_pixmaps([_to_qimage(image, target_size)])
 
 
-def decode_webp_clip(path: str) -> list[np.ndarray]:
-    arrays: list[np.ndarray] = []
+def decode_webp_clip(path: str, target_size: int | None = None) -> list[QImage]:
+    images: list[QImage] = []
     with Image.open(path) as im:
         n = getattr(im, "n_frames", 1)
         for i in range(n):
             im.seek(i)
-            rgba = np.array(im.convert("RGBA"), dtype=np.uint8)
-            arrays.append(_rgba_to_premult(rgba))
-    return arrays
+            images.append(_to_qimage(im, target_size))
+    return images
 
 
 def discover_skins() -> list[dict[str, Any]]:
@@ -339,10 +381,18 @@ class ClipLoaderThread(QThread):
 
     clip_ready = pyqtSignal(int, str, object)
 
-    def __init__(self, skin_dir: str, token: int, load_offwork: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        skin_dir: str,
+        token: int,
+        target_size: int,
+        load_offwork: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._skin_dir = skin_dir
         self._token = token
+        self._target_size = target_size
         self._load_offwork = load_offwork
 
     def run(self) -> None:
@@ -351,17 +401,17 @@ class ClipLoaderThread(QThread):
                 return
             p = os.path.join(self._skin_dir, f"{tag}.webp")
             if os.path.isfile(p):
-                arrays = decode_webp_clip(p)
+                images = decode_webp_clip(p, self._target_size)
                 if self.isInterruptionRequested():
                     return
-                self.clip_ready.emit(self._token, tag, arrays)
+                self.clip_ready.emit(self._token, tag, images)
         if self._load_offwork and os.path.isfile(OFFWORK_PATH):
             if self.isInterruptionRequested():
                 return
-            arrays = decode_webp_clip(OFFWORK_PATH)
+            images = decode_webp_clip(OFFWORK_PATH, self._target_size)
             if self.isInterruptionRequested():
                 return
-            self.clip_ready.emit(self._token, "offwork", arrays)
+            self.clip_ready.emit(self._token, "offwork", images)
 
 
 class VideoPetWidget(QWidget):
@@ -399,21 +449,15 @@ class VideoPetWidget(QWidget):
         self.slam_start_retract = 14.0
         self.slam_impact_frame = 29.0
         self.slam_end_pose = "in"
+        self._frame_size_limit = 440
+        self._frames_target_size = 0
 
         self.idle_frames: list[QPixmap] = []
-        self.idle_arrs: list[np.ndarray] = []
         self.typing_frames: list[QPixmap] = []
-        self.typing_arrs: list[np.ndarray] = []
         self.slam_frames: list[QPixmap] = []
-        self.slam_arrs: list[np.ndarray] = []
         self.mouse_frames: list[QPixmap] = []
-        self.mouse_arrs: list[np.ndarray] = []
         self.offwork_frames: list[QPixmap] = []
-        self.offwork_arrs: list[np.ndarray] = []
         self.offwork_sleep_frames: list[QPixmap] = []
-        self.offwork_sleep_arrs: list[np.ndarray] = []
-        if os.path.isfile(OFFWORK_SLEEP_PATH):
-            self.offwork_sleep_frames, self.offwork_sleep_arrs = load_single_poster(OFFWORK_SLEEP_PATH)
         self.offwork_fps = 30.0
         self._offwork_idx = 0.0
         self._offwork_mode = False
@@ -438,8 +482,8 @@ class VideoPetWidget(QWidget):
         self._slam_impact_fired = False
         self._shake_timer = 0.0
 
-        # Short matched-silhouette seam blend (exact premultiplied RGBA, alpha=255)
-        self._prev_arr: np.ndarray | None = None
+        # Short matched-silhouette seam blend using implicit QPixmap sharing.
+        self._prev_frame: QPixmap | None = None
         self._seam_t = 1.0
         self._seam_dur = 0.08
 
@@ -489,6 +533,13 @@ class VideoPetWidget(QWidget):
         self._topmost_timer.timeout.connect(self._keep_topmost)
         self._topmost_timer.start()
 
+        self._resize_reload_timer = QTimer(self)
+        self._resize_reload_timer.setSingleShot(True)
+        self._resize_reload_timer.setInterval(250)
+        self._resize_reload_timer.timeout.connect(
+            lambda: self.set_skin(self._skin_id, save=False)
+        )
+
         self.set_skin(self._skin_id, save=False)
 
     def _keep_topmost(self) -> None:
@@ -517,6 +568,9 @@ class VideoPetWidget(QWidget):
         self.slam_start_retract = float(meta.get("slam_start_retract", 14.0))
         self.slam_impact_frame = float(meta.get("slam_impact_frame", 29.0))
         self.slam_end_pose = str(meta.get("slam_end_pose", "in"))
+        self._frame_size_limit = int(meta.get("frame_size", 440))
+        target_size = self._frame_target_size()
+        target_changed = target_size != self._frames_target_size
 
         # Stop previous loader cleanly if still running
         if self._loader is not None and self._loader.isRunning():
@@ -529,22 +583,35 @@ class VideoPetWidget(QWidget):
 
         # Show new skin poster frame instantaneously (~3ms)
         poster_path = os.path.join(info["dir"], "poster.webp")
-        self.idle_frames, self.idle_arrs = load_single_poster(poster_path)
-        self.typing_frames, self.typing_arrs = [], []
-        self.mouse_frames, self.mouse_arrs = [], []
-        self.slam_frames, self.slam_arrs = [], []
+        self.idle_frames = load_single_poster(poster_path, target_size)
+        self.typing_frames = []
+        self.mouse_frames = []
+        self.slam_frames = []
+        if target_changed:
+            self.offwork_frames = []
+        if os.path.isfile(OFFWORK_SLEEP_PATH):
+            self.offwork_sleep_frames = load_single_poster(
+                OFFWORK_SLEEP_PATH, target_size
+            )
         self._state = "idle"
         self._idle_idx = 0.0
         self._idle_dir = 1.0
         self._typing_idx = 0.0
         self._mouse_idx = 0.0
         self._slam_idx = 0.0
-        self._prev_arr = None
+        self._prev_frame = None
         self._seam_t = 1.0
 
-        self._loader = ClipLoaderThread(info["dir"], token, load_offwork=not bool(self.offwork_frames), parent=self)
+        self._loader = ClipLoaderThread(
+            info["dir"],
+            token,
+            target_size,
+            load_offwork=not bool(self.offwork_frames),
+            parent=self,
+        )
         self._loader.clip_ready.connect(self._on_clip_ready)
         self._loader.start()
+        self._frames_target_size = target_size
 
         if save:
             self.settings["skin"] = self._skin_id
@@ -553,20 +620,20 @@ class VideoPetWidget(QWidget):
             self.tray.setContextMenu(self._build_menu())
         self.update()
 
-    def _on_clip_ready(self, token: int, tag: str, arrays: list[np.ndarray]) -> None:
+    def _on_clip_ready(self, token: int, tag: str, images: list[QImage]) -> None:
         if token != self._skin_token:
             return
-        pms = _arrays_to_pixmaps(arrays)
+        pms = _images_to_pixmaps(images)
         if tag == "idle":
-            self.idle_frames, self.idle_arrs = pms, arrays
+            self.idle_frames = pms
         elif tag == "typing":
-            self.typing_frames, self.typing_arrs = pms, arrays
+            self.typing_frames = pms
         elif tag == "mouse":
-            self.mouse_frames, self.mouse_arrs = pms, arrays
+            self.mouse_frames = pms
         elif tag == "slam":
-            self.slam_frames, self.slam_arrs = pms, arrays
+            self.slam_frames = pms
         elif tag == "offwork":
-            self.offwork_frames, self.offwork_arrs = pms, arrays
+            self.offwork_frames = pms
             if self._offwork_mode and not self._offwork_video_done and self._state != "offwork":
                 self._enter_offwork_state()
 
@@ -596,29 +663,38 @@ class VideoPetWidget(QWidget):
         if hasattr(self, "tray"):
             self.tray.setContextMenu(self._build_menu())
 
-    def _current_clip_and_index(self) -> tuple[list[QPixmap], list[np.ndarray], int]:
+    def _current_clip_and_index(self) -> tuple[list[QPixmap], int]:
         if self._state == "offwork_sleep" and self.offwork_sleep_frames:
-            return self.offwork_sleep_frames, self.offwork_sleep_arrs, 0
+            return self.offwork_sleep_frames, 0
         if self._state == "offwork" and self.offwork_frames:
             idx = max(0, min(len(self.offwork_frames) - 1, int(round(self._offwork_idx))))
-            return self.offwork_frames, self.offwork_arrs, idx
+            return self.offwork_frames, idx
         if self._state == "idle":
             idx = max(0, min(len(self.idle_frames) - 1, int(round(self._idle_idx))))
-            return self.idle_frames, self.idle_arrs, idx
+            return self.idle_frames, idx
         if self._state == "mouse" and self.mouse_frames:
             idx = max(0, min(len(self.mouse_frames) - 1, int(round(self._mouse_idx))))
-            return self.mouse_frames, self.mouse_arrs, idx
+            return self.mouse_frames, idx
         if self._state == "slam" and self.slam_frames:
             idx = max(0, min(len(self.slam_frames) - 1, int(round(self._slam_idx))))
-            return self.slam_frames, self.slam_arrs, idx
+            return self.slam_frames, idx
         idx = max(0, min(len(self.typing_frames) - 1, int(round(self._typing_idx))))
-        return self.typing_frames, self.typing_arrs, idx
+        return self.typing_frames, idx
 
     def _snapshot_seam(self, duration: float = 0.08) -> None:
-        _, arrs, idx = self._current_clip_and_index()
-        self._prev_arr = arrs[idx]
+        frames, idx = self._current_clip_and_index()
+        if not frames:
+            return
+        self._prev_frame = frames[idx]
         self._seam_t = 0.0
         self._seam_dur = max(0.03, duration)
+
+    def _frame_target_size(self) -> int:
+        screen = self.screen() or QApplication.primaryScreen()
+        dpr = float(screen.devicePixelRatio()) if screen else self.devicePixelRatioF()
+        dpr = max(1.0, dpr)
+        requested = max(1, round(self.width() * dpr))
+        return min(self._frame_size_limit, max(140, requested))
 
     def _apply_window_flags(self, initial: bool = False) -> None:
         was_visible = self.isVisible()
@@ -631,17 +707,20 @@ class VideoPetWidget(QWidget):
 
     def _restore_position(self) -> None:
         pos = self.settings.get("pos")
-        screen = QApplication.primaryScreen()
+        screen = None
+        if isinstance(pos, list) and len(pos) == 2:
+            screen = QApplication.screenAt(QPoint(int(pos[0]), int(pos[1])))
+        screen = screen or QApplication.primaryScreen()
         geo = screen.availableGeometry() if screen else None
         if isinstance(pos, list) and len(pos) == 2 and geo is not None:
-            x = max(geo.left() - self.width() // 2, min(int(pos[0]), geo.right() - self.width() // 2))
-            y = max(geo.top(), min(int(pos[1]), geo.bottom() - self.height() // 2))
+            x = max(geo.left(), min(int(pos[0]), geo.right() - self.width() + 1))
+            y = max(geo.top(), min(int(pos[1]), geo.bottom() - self.height() + 1))
             self.move(x, y)
         elif geo is not None:
             self.move(geo.right() - self.width() - 24, geo.bottom() - self.height() - 6)
 
     def _reset_position(self) -> None:
-        screen = QApplication.primaryScreen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
             self.move(geo.right() - self.width() - 24, geo.bottom() - self.height() - 6)
@@ -796,7 +875,7 @@ class VideoPetWidget(QWidget):
         cw, ch = self.timer_card.width(), self.timer_card.height()
         x = self.x() + (self.width() - cw) // 2
         y = self.y() - ch + 8
-        screen = QApplication.primaryScreen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
             x = max(geo.left() + 6, min(x, geo.right() - cw - 6))
@@ -820,9 +899,15 @@ class VideoPetWidget(QWidget):
             self.todo_win.hide()
         else:
             x = self.x() - self.todo_win.width() - 8
-            y = max(40, self.y() + self.height() - self.todo_win.height())
-            if x < 16:
+            screen = self.screen() or QApplication.primaryScreen()
+            geo = screen.availableGeometry() if screen else None
+            y = self.y() + self.height() - self.todo_win.height()
+            if geo is not None:
+                y = max(geo.top() + 6, min(y, geo.bottom() - self.todo_win.height() - 6))
+            if x < (geo.left() + 6 if geo is not None else 16):
                 x = self.x() + self.width() + 8
+            if geo is not None:
+                x = max(geo.left() + 6, min(x, geo.right() - self.todo_win.width() - 6))
             self.todo_win.move(x, y)
             self.todo_win.show()
             self.todo_win.raise_()
@@ -844,6 +929,7 @@ class VideoPetWidget(QWidget):
         self.settings["size"] = px
         self.settings["pos"] = [self.x(), self.y()]
         save_settings(self.settings)
+        self._resize_reload_timer.start()
         self.update()
 
     def _set_always_on_top(self, checked: bool) -> None:
@@ -878,8 +964,8 @@ class VideoPetWidget(QWidget):
             self._bubbles = self._bubbles[-14:]
 
     def quit_app(self) -> None:
-        if self._loader.isRunning():
-            self._loader.quit()
+        if self._loader is not None and self._loader.isRunning():
+            self._loader.requestInterruption()
             self._loader.wait(500)
         self.input_detector.stop()
         self.timer_card.hide()
@@ -925,7 +1011,7 @@ class VideoPetWidget(QWidget):
             if self._seam_t < 1.0:
                 self._seam_t = min(1.0, self._seam_t + dt / self._seam_dur)
                 if self._seam_t >= 1.0:
-                    self._prev_arr = None
+                    self._prev_frame = None
             self.update()
             return
 
@@ -1085,7 +1171,7 @@ class VideoPetWidget(QWidget):
         if self._seam_t < 1.0:
             self._seam_t = min(1.0, self._seam_t + dt / self._seam_dur)
             if self._seam_t >= 1.0:
-                self._prev_arr = None
+                self._prev_frame = None
 
         if self._shake_timer > 0.0:
             self._shake_timer = max(0.0, self._shake_timer - dt)
@@ -1182,13 +1268,13 @@ class VideoPetWidget(QWidget):
             painter.translate(0.0, dy)
 
         target = self.rect()
-        pms, arrs, idx = self._current_clip_and_index()
+        pms, idx = self._current_clip_and_index()
 
-        if self._prev_arr is not None and self._seam_t < 0.995:
-            out = cv2.addWeighted(self._prev_arr, 1.0 - self._seam_t, arrs[idx], self._seam_t, 0.0)
-            h, w = out.shape[:2]
-            qimg = QImage(out.data, w, h, w * 4, QImage.Format.Format_RGBA8888_Premultiplied)
-            painter.drawImage(target, qimg)
+        if self._prev_frame is not None and self._seam_t < 0.995:
+            painter.drawPixmap(target, self._prev_frame)
+            painter.setOpacity(self._seam_t)
+            painter.drawPixmap(target, pms[idx])
+            painter.setOpacity(1.0)
         else:
             painter.drawPixmap(target, pms[idx])
 
