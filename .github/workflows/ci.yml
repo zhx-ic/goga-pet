@@ -50,6 +50,8 @@ jobs:
 
       - name: Unit checks (blend helper vs reference math)
         shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
         run: python -m tests.check_blend
 
   # 2) 真正打一次包，并对产物跑 --check / --selftest。
