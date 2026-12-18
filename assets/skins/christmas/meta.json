@@ -13,5 +13,7 @@
   "typing_frames": 57,
   "mouse_frames": 83,
   "slam_frames": 46,
-  "frame_size": 440
+  "frame_size": 440,
+  "pet_fps": 16.0,
+  "pet_loop_start": 18.0
 }

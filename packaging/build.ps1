@@ -100,6 +100,7 @@ if ($LASTEXITCODE -ne 0) {
 # that is what previously broke the build with
 #   ERROR: Unable to find '<repo>\_build\assets'.
 $SkinsDir = Join-Path $AssetsDir "skins"
+$SoundsDir = Join-Path $AssetsDir "sounds"
 $OffworkPath = Join-Path $AssetsDir "offwork.webp"
 $OffworkSleepPath = Join-Path $AssetsDir "offwork_sleep.webp"
 
@@ -113,6 +114,7 @@ $pyInstallerArgs = @(
     "--name", $AppName
     "--icon", $IconPath
     "--add-data", "$SkinsDir;assets\skins"
+    "--add-data", "$SoundsDir;assets\sounds"
     "--add-data", "$IconPath;assets"
     "--add-data", "$OffworkPath;assets"
     "--add-data", "$OffworkSleepPath;assets"

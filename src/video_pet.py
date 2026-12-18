@@ -26,19 +26,22 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
-from PyQt6.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QActionGroup,
     QBrush,
     QColor,
+    QCursor,
     QFont,
     QFontMetricsF,
     QIcon,
     QImage,
     QPainter,
+    QPainterPath,
     QPen,
     QPixmap,
+    QRadialGradient,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -53,6 +56,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .env_check import data_dir as _env_data_dir, resource_dir as _env_resource_dir
+from .key_sound import KeySoundPlayer, SOUND_THEMES, VALID_SOUND_THEMES
 from .todo_dialog import TodoWindow
 from .work_timer import WorkTimerCard
 
@@ -166,6 +170,80 @@ class KeyBubble:
     theme_idx: int
 
 
+@dataclass
+class PetParticle:
+    kind: str  # "heart", "sparkle", "text", "angry"
+    text: str
+    x: float
+    y: float
+    vx: float
+    vy: float
+    size: float
+    rot: float
+    phase: float
+    life: float
+    max_life: float
+    color: tuple[int, int, int]
+
+
+PET_HEART_COLORS: list[tuple[int, int, int]] = [
+    (255, 107, 152),
+    (255, 134, 174),
+    (244, 90, 138),
+    (255, 158, 125),
+]
+
+
+def _make_pet_cursor(pressed: bool = False) -> QCursor:
+    """Create a cute vector petting-hand cursor without external image files."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.translate(16.0, 16.0)
+    p.rotate(-16.0 if pressed else -6.0)
+    if pressed:
+        p.scale(1.04, 0.90)
+        p.translate(0.0, 1.5)
+
+    # Soft shadow
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(80, 42, 58, 45))
+    p.drawEllipse(QRectF(-9.5, -5.0, 20.0, 16.5))
+
+    outline = QPen(QColor(156, 86, 102, 235), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    fill = QBrush(QColor(255, 232, 218, 248))
+    p.setPen(outline)
+    p.setBrush(fill)
+
+    # Four cute rounded fingers curving downward for head-patting
+    for fx, fy, fw, fh in (
+        (-7.8, -8.5, 4.3, 10.5),
+        (-3.6, -10.5, 4.4, 11.8),
+        (0.8, -10.0, 4.4, 11.4),
+        (5.0, -7.8, 4.0, 9.8),
+    ):
+        p.drawRoundedRect(QRectF(fx, fy, fw, fh), 2.1, 2.1)
+
+    # Palm
+    p.drawRoundedRect(QRectF(-8.5, -2.5, 17.6, 12.2), 6.2, 6.2)
+
+    # Thumb
+    p.save()
+    p.translate(-8.2, 2.2)
+    p.rotate(-34.0)
+    p.drawRoundedRect(QRectF(-2.2, -4.8, 4.2, 8.2), 2.0, 2.0)
+    p.restore()
+
+    # Tiny pink palm pad / heart accent
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(255, 146, 178, 170))
+    p.drawEllipse(QRectF(-3.2, 1.6, 6.4, 4.6))
+
+    p.end()
+    return QCursor(pm, 16, 20)
+
+
 class GlobalInputDetector:
     """
     Rock-solid Windows global keyboard & mouse detector.
@@ -274,6 +352,8 @@ def load_settings() -> dict[str, Any]:
         "size": 300,
         "always_on_top": True,
         "show_key_popups": True,
+        "enable_petting": True,
+        "key_sound": "mahjong",
         "pos": None,
     }
     if os.path.exists(SETTINGS_PATH):
@@ -384,7 +464,7 @@ class ClipLoaderThread(QThread):
         self._load_offwork = load_offwork
 
     def run(self) -> None:
-        for tag in ("idle", "typing", "mouse", "slam"):
+        for tag in ("idle", "typing", "mouse", "slam", "pet"):
             if self.isInterruptionRequested():
                 return
             p = os.path.join(self._skin_dir, f"{tag}.webp")
@@ -405,6 +485,7 @@ class ClipLoaderThread(QThread):
 class VideoPetWidget(QWidget):
     # FSM states:
     #   "idle"            : Pose OUT (idle[0..96] ping-pong)
+    #   "pet"             : Pose OUT optional pet.webp (pet[0..N-1] ping-pong while head-patted)
     #   "mouse"           : Pose OUT (mouse[0..96] ping-pong, lower priority than typing/slam!)
     #   "enter_typing"    : Real bridge OUT->IN (typing[0..16] forward)
     #   "typing"          : Pose IN  (typing[16..96] ping-pong)
@@ -433,6 +514,8 @@ class VideoPetWidget(QWidget):
         self.idle_fps = 22.38
         self.slam_fps = 30.0
         self.mouse_fps = 22.38
+        self.pet_fps = 16.0
+        self.pet_loop_start = 18.0
         self.slam_start_idle = 2.0
         self.slam_start_retract = 14.0
         self.slam_impact_frame = 29.0
@@ -446,6 +529,8 @@ class VideoPetWidget(QWidget):
         self.slam_arrs: list[np.ndarray] = []
         self.mouse_frames: list[QPixmap] = []
         self.mouse_arrs: list[np.ndarray] = []
+        self.pet_frames: list[QPixmap] = []
+        self.pet_arrs: list[np.ndarray] = []
         self.offwork_frames: list[QPixmap] = []
         self.offwork_arrs: list[np.ndarray] = []
         self.offwork_sleep_frames: list[QPixmap] = []
@@ -458,6 +543,11 @@ class VideoPetWidget(QWidget):
         self._offwork_video_done = False
 
         self.input_detector = GlobalInputDetector()
+        saved_sound = str(self.settings.get("key_sound", "mahjong"))
+        if saved_sound not in VALID_SOUND_THEMES:
+            saved_sound = "mahjong"
+            self.settings["key_sound"] = saved_sound
+        self.key_sound = KeySoundPlayer(saved_sound)
 
         # Clean single-clip FSM state
         self._state = "idle"
@@ -467,7 +557,40 @@ class VideoPetWidget(QWidget):
         self._typing_dir = 1.0
         self._mouse_idx = 0.0
         self._mouse_dir = 1.0
+        self._pet_idx = 0.0
+        self._pet_dir = 1.0
         self._slam_idx = 0.0
+
+        # Head-patting interaction state (hover + horizontal rub, zero conflict with click/drag)
+        self._pet_cursor_open = _make_pet_cursor(pressed=False)
+        self._pet_cursor_pat = _make_pet_cursor(pressed=True)
+        self._pet_cursor_mode = "default"
+        self._pet_hovering = False
+        self._pet_last_hover_time = -10.0
+        self._pet_active = False
+        self._pet_last_rub_time = -10.0
+        self._pet_last_nx: float | None = None
+        self._pet_stroke_dir = 0
+        self._pet_stroke_accum = 0.0
+        self._pet_reversals: list[float] = []
+        self._pet_travel_accum = 0.0
+        self._pet_speed = 0.0
+        self._pet_vx = 0.0
+        self._pet_cursor_nx = 0.49
+        self._pet_cursor_ny = 0.24
+        self._pet_squish = 0.0
+        self._pet_squish_vel = 0.0
+        self._pet_lean = 0.0
+        self._pet_lean_vel = 0.0
+        self._pet_blush = 0.0
+        self._pet_overstim = 0.0
+        self._pet_protest_until = -10.0
+        self._pet_particle_cd = 0.0
+        self._pet_word_cd = 0.0
+        self._pet_particles: list[PetParticle] = []
+        self._pet_word_idx = 0
+        self._pet_session_count = int(self.settings.get("pet_count", 0))
+        self._pet_counted_this_bout = False
 
         self._last_key_time = -10.0
         self._last_mouse_time = -10.0
@@ -506,6 +629,7 @@ class VideoPetWidget(QWidget):
         self.todo_win.todos_changed.connect(lambda _n: self.tray.setContextMenu(self._build_menu()) if hasattr(self, "tray") else None)
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMouseTracking(True)
         self._apply_window_flags(initial=True)
         size = int(self.settings.get("size", 300))
         self.setFixedSize(size, size)
@@ -551,6 +675,8 @@ class VideoPetWidget(QWidget):
         self.fps = float(meta.get("fps", 22.38))
         self.idle_fps = float(meta.get("idle_fps", self.fps))
         self.mouse_fps = float(meta.get("mouse_fps", 22.38))
+        self.pet_fps = float(meta.get("pet_fps", 16.0))
+        self.pet_loop_start = float(meta.get("pet_loop_start", 18.0))
         self.mouse_loop_start = float(meta.get("mouse_loop_start", 12.0))
         self.slam_fps = float(meta.get("slam_fps", 30.0))
         self.slam_start_idle = float(meta.get("slam_start_idle", 2.0))
@@ -572,11 +698,14 @@ class VideoPetWidget(QWidget):
         self.typing_frames, self.typing_arrs = [], []
         self.mouse_frames, self.mouse_arrs = [], []
         self.slam_frames, self.slam_arrs = [], []
+        self.pet_frames, self.pet_arrs = [], []
         self._state = "idle"
         self._idle_idx = 0.0
         self._idle_dir = 1.0
         self._typing_idx = 0.0
         self._mouse_idx = 0.0
+        self._pet_idx = 0.0
+        self._pet_dir = 1.0
         self._slam_idx = 0.0
         self._prev_arr = None
         self._seam_t = 1.0
@@ -604,6 +733,8 @@ class VideoPetWidget(QWidget):
             self.mouse_frames, self.mouse_arrs = pms, arrays
         elif tag == "slam":
             self.slam_frames, self.slam_arrs = pms, arrays
+        elif tag == "pet":
+            self.pet_frames, self.pet_arrs = pms, arrays
         elif tag == "offwork":
             self.offwork_frames, self.offwork_arrs = pms, arrays
             if self._offwork_mode and not self._offwork_video_done and self._state != "offwork":
@@ -647,6 +778,9 @@ class VideoPetWidget(QWidget):
         if self._state == "mouse" and self.mouse_frames:
             idx = max(0, min(len(self.mouse_frames) - 1, int(round(self._mouse_idx))))
             return self.mouse_frames, self.mouse_arrs, idx
+        if self._state == "pet" and self.pet_frames:
+            idx = max(0, min(len(self.pet_frames) - 1, int(round(self._pet_idx))))
+            return self.pet_frames, self.pet_arrs, idx
         if self._state == "slam" and self.slam_frames:
             idx = max(0, min(len(self.slam_frames) - 1, int(round(self._slam_idx))))
             return self.slam_frames, self.slam_arrs, idx
@@ -816,6 +950,22 @@ class VideoPetWidget(QWidget):
         act_pop.toggled.connect(self._set_key_popups)
         menu.addAction(act_pop)
 
+        act_pet = QAction("🖐 摸头互动", menu, checkable=True)
+        act_pet.setChecked(bool(self.settings.get("enable_petting", True)))
+        act_pet.toggled.connect(self._set_enable_petting)
+        menu.addAction(act_pet)
+
+        sound_menu = menu.addMenu("🔊 敲击音效")
+        sound_group = QActionGroup(sound_menu)
+        sound_group.setExclusive(True)
+        cur_sound = self.key_sound.theme
+        for tid, tlabel in SOUND_THEMES:
+            act_snd = QAction(tlabel, sound_menu, checkable=True)
+            act_snd.setChecked(tid == cur_sound)
+            act_snd.triggered.connect(lambda _=False, theme_id=tid: self._set_key_sound(theme_id))
+            sound_group.addAction(act_snd)
+            sound_menu.addAction(act_snd)
+
         act_top = QAction("📌 窗口始终置顶", menu, checkable=True)
         act_top.setChecked(bool(self.settings.get("always_on_top", True)))
         act_top.toggled.connect(self._set_always_on_top)
@@ -896,6 +1046,301 @@ class VideoPetWidget(QWidget):
             self._bubbles.clear()
         save_settings(self.settings)
 
+    def _set_enable_petting(self, checked: bool) -> None:
+        self.settings["enable_petting"] = bool(checked)
+        if not checked:
+            self._pet_active = False
+            self._pet_hovering = False
+            self._pet_particles.clear()
+            self._pet_overstim = 0.0
+            self._set_pet_cursor("default")
+        save_settings(self.settings)
+
+    def _set_key_sound(self, theme: str) -> None:
+        if theme not in VALID_SOUND_THEMES:
+            theme = "off"
+        self.key_sound.set_theme(theme, preview=(theme != "off"))
+        self.settings["key_sound"] = theme
+        save_settings(self.settings)
+        if hasattr(self, "tray"):
+            self.tray.setContextMenu(self._build_menu())
+
+    def _set_pet_cursor(self, mode: str) -> None:
+        if mode == self._pet_cursor_mode:
+            return
+        self._pet_cursor_mode = mode
+        if mode == "pat":
+            self.setCursor(self._pet_cursor_pat)
+        elif mode == "open":
+            self.setCursor(self._pet_cursor_open)
+        else:
+            self.unsetCursor()
+
+    def _spawn_pet_particle(
+        self,
+        kind: str,
+        nx: float,
+        ny: float,
+        text: str = "",
+        color: tuple[int, int, int] | None = None,
+    ) -> None:
+        if kind == "heart":
+            c = color or random.choice(PET_HEART_COLORS)
+            p = PetParticle(
+                kind="heart",
+                text="",
+                x=max(0.14, min(0.86, nx + random.uniform(-0.07, 0.07))),
+                y=max(0.06, min(0.55, ny + random.uniform(-0.04, 0.02))),
+                vx=random.uniform(-0.05, 0.05),
+                vy=random.uniform(-0.28, -0.17),
+                size=random.uniform(0.045, 0.068),
+                rot=random.uniform(-16.0, 16.0),
+                phase=random.uniform(0.0, math.tau),
+                life=0.0,
+                max_life=random.uniform(0.95, 1.35),
+                color=c,
+            )
+        elif kind == "sparkle":
+            c = color or (255, 210, 96)
+            p = PetParticle(
+                kind="sparkle",
+                text="",
+                x=max(0.14, min(0.86, nx + random.uniform(-0.09, 0.09))),
+                y=max(0.05, min(0.52, ny + random.uniform(-0.05, 0.03))),
+                vx=random.uniform(-0.07, 0.07),
+                vy=random.uniform(-0.22, -0.12),
+                size=random.uniform(0.030, 0.048),
+                rot=random.uniform(-25.0, 25.0),
+                phase=random.uniform(0.0, math.tau),
+                life=0.0,
+                max_life=random.uniform(0.65, 0.95),
+                color=c,
+            )
+        elif kind == "angry":
+            c = color or (244, 72, 92)
+            p = PetParticle(
+                kind="angry",
+                text="",
+                x=max(0.18, min(0.82, nx + random.uniform(-0.08, 0.08))),
+                y=max(0.06, min(0.42, ny + random.uniform(-0.04, 0.02))),
+                vx=random.uniform(-0.14, 0.14),
+                vy=random.uniform(-0.32, -0.18),
+                size=random.uniform(0.045, 0.062),
+                rot=random.uniform(-18.0, 18.0),
+                phase=random.uniform(0.0, math.tau),
+                life=0.0,
+                max_life=random.uniform(0.75, 1.05),
+                color=c,
+            )
+        else:
+            c = color or (225, 76, 128)
+            p = PetParticle(
+                kind="text",
+                text=text,
+                x=max(0.22, min(0.78, nx + random.uniform(-0.05, 0.05))),
+                y=max(0.08, min(0.36, ny - 0.05)),
+                vx=random.uniform(-0.025, 0.025),
+                vy=-0.16,
+                size=1.0,
+                rot=random.uniform(-4.5, 4.5),
+                phase=random.uniform(0.0, math.tau),
+                life=0.0,
+                max_life=1.25,
+                color=c,
+            )
+        self._pet_particles.append(p)
+        if len(self._pet_particles) > 22:
+            self._pet_particles = self._pet_particles[-22:]
+
+    def _step_pet_particles(self, dt: float) -> None:
+        if not self._pet_particles:
+            return
+        alive: list[PetParticle] = []
+        for p in self._pet_particles:
+            p.life += dt
+            if p.life < p.max_life:
+                sway = math.sin(p.life * 6.0 + p.phase) * (0.045 if p.kind == "heart" else 0.02)
+                p.x += (p.vx + sway) * dt
+                p.y += p.vy * dt
+                p.vy *= 0.965
+                p.vx *= 0.96
+                alive.append(p)
+        self._pet_particles = alive
+
+    def _update_petting(self, now: float, dt: float, sleeping: bool = False) -> tuple[bool, bool]:
+        """Track hover + horizontal head-rubbing without conflicting with click/drag.
+
+        Returns ``(suppress_mouse_anim, trigger_protest_slam)``.
+        """
+        enabled = bool(self.settings.get("enable_petting", True))
+        can_interact = (
+            enabled
+            and self.isVisible()
+            and not self._menu_open
+            and self._drag_pos is None
+            and not self._drag_moved
+            and (QApplication.mouseButtons() == Qt.MouseButton.NoButton)
+        )
+
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        local = self.mapFromGlobal(QCursor.pos())
+        nx = local.x() / w
+        ny = local.y() / h
+
+        if sleeping:
+            in_box = (0.14 <= nx <= 0.86) and (0.16 <= ny <= 0.82)
+        else:
+            in_box = (0.20 <= nx <= 0.80) and (0.02 <= ny <= 0.50)
+
+        # Allow brief grace over transparent pixels around ears/hair while actively rubbing
+        over_widget = self.underMouse() or (
+            self.rect().contains(local) and ((now - self._pet_last_hover_time) <= 0.20)
+        )
+        in_head = can_interact and in_box and over_widget
+
+        trigger_protest = False
+
+        if in_head:
+            self._pet_hovering = True
+            self._pet_last_hover_time = now
+            self._pet_cursor_nx = nx
+            self._pet_cursor_ny = ny
+
+            if self._pet_last_nx is not None:
+                dx = nx - self._pet_last_nx
+                abs_dx = abs(dx)
+                inst_vx = dx / dt
+                self._pet_vx = self._pet_vx * 0.65 + inst_vx * 0.35
+                inst_speed = abs_dx / dt
+                self._pet_speed = self._pet_speed * 0.72 + inst_speed * 0.28
+
+                if abs_dx >= 0.004:
+                    self._pet_travel_accum += abs_dx
+                    step_dir = 1 if dx > 0 else -1
+                    if self._pet_stroke_dir == 0:
+                        self._pet_stroke_dir = step_dir
+                        self._pet_stroke_accum = abs_dx
+                    elif step_dir == self._pet_stroke_dir:
+                        self._pet_stroke_accum += abs_dx
+                    else:
+                        if self._pet_stroke_accum >= 0.028:
+                            self._pet_reversals.append(now)
+                        self._pet_stroke_dir = step_dir
+                        self._pet_stroke_accum = abs_dx
+
+                    if self._pet_active:
+                        self._pet_last_rub_time = now
+            self._pet_last_nx = nx
+
+            # Prune old direction reversals (>0.95s) and gently decay travel accumulator
+            self._pet_reversals = [t for t in self._pet_reversals if (now - t) <= 0.95]
+            self._pet_travel_accum = max(0.0, self._pet_travel_accum - dt * 0.42)
+
+            # Intentional head-rub trigger: >=2 reversals OR sustained gentle back-and-forth
+            rub_detected = (len(self._pet_reversals) >= 2) or (
+                len(self._pet_reversals) >= 1 and self._pet_travel_accum >= 0.38
+            )
+            if rub_detected:
+                self._pet_active = True
+                self._pet_last_rub_time = now
+                if not self._pet_counted_this_bout:
+                    self._pet_counted_this_bout = True
+                    self._pet_session_count += 1
+                    self.settings["pet_count"] = self._pet_session_count
+        else:
+            self._pet_hovering = False
+            self._pet_last_nx = None
+            self._pet_stroke_dir = 0
+            self._pet_stroke_accum = 0.0
+            self._pet_travel_accum = max(0.0, self._pet_travel_accum - dt * 1.2)
+            self._pet_vx *= 0.80
+            self._pet_speed *= 0.80
+            self._pet_reversals = [t for t in self._pet_reversals if (now - t) <= 0.95]
+
+        # Grace tail after stopping rub
+        if self._pet_active and (now - self._pet_last_rub_time) > 0.55:
+            self._pet_active = False
+            self._pet_counted_this_bout = False
+
+        # Update custom petting cursor
+        if in_head:
+            self._set_pet_cursor("pat" if self._pet_active else "open")
+        else:
+            self._set_pet_cursor("default")
+
+        # Fast-rubbing protest easter egg (awake only; lower threshold so brisk rubbing triggers easily)
+        if self._pet_active and not sleeping and now >= self._pet_protest_until:
+            if self._pet_speed >= 1.35:
+                self._pet_overstim = min(1.0, self._pet_overstim + dt * 1.15)
+            else:
+                self._pet_overstim = max(0.0, self._pet_overstim - dt * 0.25)
+
+            if self._pet_overstim >= 1.0:
+                self._pet_overstim = 0.0
+                self._pet_protest_until = now + 3.8
+                self._pet_active = False
+                self._pet_reversals.clear()
+                self._pet_travel_accum = 0.0
+                trigger_protest = True
+                self._spawn_pet_particle("text", 0.50, 0.14, text="别摸啦！", color=(220, 48, 72))
+                for _ in range(3):
+                    self._spawn_pet_particle("angry", self._pet_cursor_nx, max(0.10, self._pet_cursor_ny))
+        else:
+            self._pet_overstim = max(0.0, self._pet_overstim - dt * 0.55)
+
+        # Spawn happy hearts / sparkles while petting (no text spam — only "别摸啦！" on fast rub)
+        self._pet_particle_cd = max(0.0, self._pet_particle_cd - dt)
+        if self._pet_active:
+            if self._pet_particle_cd <= 0.0:
+                self._spawn_pet_particle("heart", self._pet_cursor_nx, max(0.08, self._pet_cursor_ny - 0.02))
+                if not sleeping and random.random() < 0.45:
+                    self._spawn_pet_particle("sparkle", self._pet_cursor_nx, max(0.06, self._pet_cursor_ny))
+                rate = 0.34 if sleeping else max(0.14, 0.28 - min(0.12, self._pet_speed * 0.04))
+                self._pet_particle_cd = rate
+
+        # Spring-damper physics for soft squash & cursor-following lean
+        has_pet_video = bool(self.pet_frames) and not sleeping
+        if self._pet_active:
+            intensity = min(1.0, 0.48 + self._pet_speed * 0.24)
+            pulse = (0.08 if has_pet_video else 0.14) * math.sin(now * 11.0)
+            base_squish = 0.38 if sleeping else (0.38 if has_pet_video else 0.72)
+            squish_target = base_squish * intensity + pulse
+            offset_lean = max(-1.0, min(1.0, (self._pet_cursor_nx - 0.49) * 2.2))
+            vel_lean = max(-1.0, min(1.0, self._pet_vx * 0.32))
+            lean_target = max(-1.0, min(1.0, offset_lean * 0.45 + vel_lean * 0.55))
+            if sleeping:
+                lean_target *= 0.45
+            elif has_pet_video:
+                lean_target *= 0.70
+        elif in_head:
+            # Subtle warm anticipation squish when hovering hand over head
+            squish_target = 0.14 if not sleeping else 0.08
+            lean_target = max(-0.35, min(0.35, (self._pet_cursor_nx - 0.49) * 0.85))
+        else:
+            squish_target = 0.0
+            lean_target = 0.0
+
+        stiffness = 145.0
+        damping = 14.5
+        self._pet_squish_vel += ((squish_target - self._pet_squish) * stiffness - self._pet_squish_vel * damping) * dt
+        self._pet_squish += self._pet_squish_vel * dt
+        self._pet_squish = max(-0.22, min(1.15, self._pet_squish))
+
+        self._pet_lean_vel += ((lean_target - self._pet_lean) * stiffness - self._pet_lean_vel * damping) * dt
+        self._pet_lean += self._pet_lean_vel * dt
+        self._pet_lean = max(-1.2, min(1.2, self._pet_lean))
+
+        if self._pet_active and not sleeping:
+            self._pet_blush = min(1.0, self._pet_blush + dt * 2.2)
+        else:
+            self._pet_blush = max(0.0, self._pet_blush - dt * 0.90)
+
+        self._step_pet_particles(dt)
+
+        suppress_mouse = in_head or self._pet_active
+        return suppress_mouse, trigger_protest
+
     def _spawn_key_bubble(self, label: str, norm_x: float) -> None:
         x = max(0.14, min(0.84, norm_x + random.uniform(-0.025, 0.025)))
         y = random.uniform(0.77, 0.82)
@@ -934,6 +1379,7 @@ class VideoPetWidget(QWidget):
 
     def quit_app(self) -> None:
         self._stop_loader()
+        self.key_sound.close()
         self.input_detector.stop()
         self.timer_card.hide()
         self.todo_win.hide()
@@ -949,14 +1395,20 @@ class VideoPetWidget(QWidget):
 
         pressed_events, any_non_enter_typing, enter_pressed, mouse_active, _ = self.input_detector.poll()
 
+        in_offwork_sleep = self._offwork_mode and (self._state == "offwork_sleep")
+        suppress_mouse_anim, protest_slam = self._update_petting(now, dt, sleeping=in_offwork_sleep)
+
         if any_non_enter_typing:
             self._last_key_time = now
-        if mouse_active:
+        if mouse_active and not suppress_mouse_anim:
             self._last_mouse_time = now
 
-        if pressed_events and self.settings.get("show_key_popups", True):
-            for label, norm_x in pressed_events[:3]:
-                self._spawn_key_bubble(label, norm_x)
+        if pressed_events:
+            for label, _norm_x in pressed_events[:2]:
+                self.key_sound.play_label(label)
+            if self.settings.get("show_key_popups", True):
+                for label, norm_x in pressed_events[:3]:
+                    self._spawn_key_bubble(label, norm_x)
 
         # Off-work mode: play celebration video ONCE, then hold sleeping image for the rest of off-work time
         if self._offwork_mode and (self.offwork_frames or self.offwork_sleep_frames):
@@ -982,20 +1434,21 @@ class VideoPetWidget(QWidget):
             self.update()
             return
 
-        # Priority: Enter > active typing > mouse movement > idle.
+        # Priority: Enter/protest slam > active typing > optional pet clip > mouse movement > idle.
         # If the user just moved the mouse and hasn't pressed a key for >= 0.25s,
         # let mouse take over smoothly instead of waiting for the full typing tail!
         key_age = now - self._last_key_time
         mouse_age = now - self._last_mouse_time
-        mouse_fresh = bool(self.mouse_frames) and (mouse_age <= self._mouse_debounce_sec)
+        mouse_fresh = bool(self.mouse_frames) and (mouse_age <= self._mouse_debounce_sec) and (not suppress_mouse_anim)
         typing_wanted = bool(self.typing_frames) and (key_age <= self._typing_debounce_sec)
         if typing_wanted and mouse_fresh and (key_age > 0.25) and (mouse_age <= 0.12):
             typing_wanted = False
-        mouse_wanted = mouse_fresh and (not typing_wanted)
+        pet_clip_wanted = bool(self.pet_frames) and self._pet_active and (not typing_wanted)
+        mouse_wanted = mouse_fresh and (not typing_wanted) and (not pet_clip_wanted)
 
-        # Priority 1: Enter desk-slam
-        if enter_pressed and self.slam_frames:
-            if self._state in ("idle", "mouse"):
+        # Priority 1: Enter desk-slam (or frantic head-rub protest slam)
+        if (enter_pressed or protest_slam) and self.slam_frames:
+            if self._state in ("idle", "mouse", "pet"):
                 self._snapshot_seam(0.09)
                 self._state = "slam"
                 self._slam_idx = self.slam_start_idle
@@ -1018,6 +1471,7 @@ class VideoPetWidget(QWidget):
         n_idle = len(self.idle_frames)
         n_typ = len(self.typing_frames)
         n_mouse = len(self.mouse_frames)
+        n_pet = len(self.pet_frames)
         n_slam = len(self.slam_frames)
         bridge_end = 16.0
 
@@ -1027,6 +1481,11 @@ class VideoPetWidget(QWidget):
                 self._state = "enter_typing"
                 self._typing_idx = 0.0
                 self._typing_dir = 1.0
+            elif pet_clip_wanted:
+                self._snapshot_seam(0.10)
+                self._state = "pet"
+                self._pet_idx = 0.0
+                self._pet_dir = 1.0
             elif mouse_wanted:
                 self._snapshot_seam(0.09)
                 self._state = "mouse"
@@ -1042,6 +1501,48 @@ class VideoPetWidget(QWidget):
                         self._idle_idx = 0.0
                         self._idle_dir = 1.0
 
+        elif self._state == "pet":
+            if typing_wanted:
+                self._snapshot_seam(0.07)
+                self._state = "enter_typing"
+                self._typing_idx = 0.0
+                self._typing_dir = 1.0
+            elif not pet_clip_wanted:
+                # Smoothly relax smile back toward frame 0 before cross-fading to idle/mouse
+                if self._pet_idx > 1.0 and self._pet_idx <= min(float(max(1, n_pet - 1)), self.pet_loop_start + 12.0):
+                    self._pet_idx = max(0.0, self._pet_idx - self.pet_fps * 2.2 * dt)
+                else:
+                    self._snapshot_seam(0.14)
+                    if mouse_wanted:
+                        self._mouse_idx = 0.0
+                        self._mouse_dir = 1.0
+                        self._state = "mouse"
+                    else:
+                        self._idle_idx = 0.0
+                        self._idle_dir = 1.0
+                        self._state = "idle"
+                if self._pet_idx <= 0.5 and self._state == "pet":
+                    self._snapshot_seam(0.09)
+                    if mouse_wanted:
+                        self._mouse_idx = 0.0
+                        self._mouse_dir = 1.0
+                        self._state = "mouse"
+                    else:
+                        self._idle_idx = 0.0
+                        self._idle_dir = 1.0
+                        self._state = "idle"
+            elif n_pet > 1:
+                loop_lo = min(float(max(0, n_pet - 10)), self.pet_loop_start)
+                # Fast-forward initial transition into the full beaming crescent-eyed smile (~0.45s)!
+                speed_mul = 2.30 if (self._pet_dir > 0 and self._pet_idx < loop_lo) else 1.0
+                self._pet_idx += self._pet_dir * self.pet_fps * speed_mul * dt
+                if self._pet_idx >= n_pet - 1:
+                    self._pet_idx = float(n_pet - 1)
+                    self._pet_dir = -1.0
+                elif self._pet_dir < 0 and self._pet_idx <= loop_lo:
+                    self._pet_idx = loop_lo
+                    self._pet_dir = 1.0
+
         elif self._state == "mouse":
             # Keyboard strictly preempts mouse immediately!
             if typing_wanted:
@@ -1049,6 +1550,11 @@ class VideoPetWidget(QWidget):
                 self._state = "enter_typing"
                 self._typing_idx = 0.0
                 self._typing_dir = 1.0
+            elif pet_clip_wanted:
+                self._snapshot_seam(0.10)
+                self._pet_idx = 0.0
+                self._pet_dir = 1.0
+                self._state = "pet"
             elif not mouse_wanted:
                 # Smoothly retract hand back to idle pose instead of snapping abruptly
                 if self._mouse_idx > 1.0 and self._mouse_idx <= min(float(n_mouse - 1), self.mouse_loop_start + 6.0):
@@ -1242,10 +1748,147 @@ class VideoPetWidget(QWidget):
             painter.drawText(top_rect, Qt.AlignmentFlag.AlignCenter, b.label)
             painter.restore()
 
+    def _draw_pet_blush(self, painter: QPainter) -> None:
+        if self._pet_blush <= 0.01 or self._state in ("offwork", "offwork_sleep"):
+            return
+        w, h = float(self.width()), float(self.height())
+        # Keep blush gentler when real pet.webp video is already showing natural rosy smile
+        max_alpha = 46.0 if (self._state == "pet" and self.pet_frames) else 88.0
+        alpha = int(round(self._pet_blush * max_alpha))
+        rx = w * 0.056
+        ry = h * 0.032
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        for cx_norm in (0.405, 0.565):
+            cx, cy = w * cx_norm, h * 0.435
+            painter.save()
+            painter.translate(cx, cy)
+            painter.scale(1.0, ry / max(1.0, rx))
+            grad = QRadialGradient(QPointF(0.0, 0.0), rx)
+            grad.setColorAt(0.0, QColor(255, 112, 148, alpha))
+            grad.setColorAt(0.55, QColor(255, 128, 162, int(alpha * 0.48)))
+            grad.setColorAt(1.0, QColor(255, 140, 170, 0))
+            painter.setBrush(QBrush(grad))
+            painter.drawEllipse(QPointF(0.0, 0.0), rx, rx)
+            painter.restore()
+        painter.restore()
+
+    def _draw_pet_particles(self, painter: QPainter) -> None:
+        if not self._pet_particles:
+            return
+        w, h = float(self.width()), float(self.height())
+        word_px = max(11, int(round(w * 0.044)))
+        word_font = QFont("Microsoft YaHei UI")
+        word_font.setPixelSize(word_px)
+        word_font.setBold(True)
+        fm = QFontMetricsF(word_font)
+
+        for p in self._pet_particles:
+            t = p.life / p.max_life
+            if t < 0.16:
+                u = t / 0.16
+                pop = 0.40 + 0.78 * math.sin(u * math.pi * 0.5)
+            elif t < 0.30:
+                u = (t - 0.16) / 0.14
+                pop = 1.18 - 0.18 * u
+            else:
+                pop = 1.0 - 0.12 * ((t - 0.30) / 0.70)
+
+            if t < 0.10:
+                alpha = t / 0.10
+            elif t > 0.62:
+                alpha = max(0.0, 1.0 - ((t - 0.62) / 0.38) ** 1.35)
+            else:
+                alpha = 1.0
+            a_u8 = int(max(0, min(255, round(alpha * 255))))
+            if a_u8 <= 2:
+                continue
+
+            cx = p.x * w
+            cy = p.y * h
+            r, g, b = p.color
+
+            painter.save()
+            painter.translate(cx, cy)
+            painter.rotate(p.rot * (1.0 - t * 0.35))
+            painter.scale(pop, pop)
+
+            if p.kind == "heart":
+                s = max(7.0, p.size * w)
+                path = QPainterPath()
+                path.moveTo(0.0, s * 0.32)
+                path.cubicTo(-s * 0.58, -s * 0.18, -s * 0.52, -s * 0.72, 0.0, -s * 0.30)
+                path.cubicTo(s * 0.52, -s * 0.72, s * 0.58, -s * 0.18, 0.0, s * 0.32)
+                painter.setPen(QPen(QColor(255, 255, 255, int(a_u8 * 0.85)), max(1.1, s * 0.09)))
+                painter.setBrush(QBrush(QColor(r, g, b, a_u8)))
+                painter.drawPath(path)
+
+            elif p.kind == "sparkle":
+                s = max(5.5, p.size * w)
+                path = QPainterPath()
+                inner = s * 0.24
+                path.moveTo(0.0, -s * 0.55)
+                path.quadTo(inner * 0.4, -inner * 0.4, s * 0.55, 0.0)
+                path.quadTo(inner * 0.4, inner * 0.4, 0.0, s * 0.55)
+                path.quadTo(-inner * 0.4, inner * 0.4, -s * 0.55, 0.0)
+                path.quadTo(-inner * 0.4, -inner * 0.4, 0.0, -s * 0.55)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(r, g, b, a_u8)))
+                painter.drawPath(path)
+
+            elif p.kind == "angry":
+                s = max(6.5, p.size * w)
+                pen = QPen(QColor(r, g, b, a_u8), max(1.8, s * 0.14), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                off = s * 0.16
+                arm = s * 0.38
+                for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    path = QPainterPath()
+                    path.moveTo(sx * off, sy * (off + arm))
+                    path.quadTo(sx * off, sy * off, sx * (off + arm), sy * off)
+                    painter.drawPath(path)
+
+            else:
+                painter.setFont(word_font)
+                tw = fm.horizontalAdvance(p.text)
+                pad_x = max(7.0, w * 0.024)
+                bh = max(20.0, w * 0.074)
+                bw = tw + pad_x * 2.0
+                rad = bh * 0.48
+                # Keep text pill inside widget horizontally
+                if cx - bw * 0.5 < 4.0:
+                    painter.translate(4.0 - (cx - bw * 0.5), 0.0)
+                elif cx + bw * 0.5 > w - 4.0:
+                    painter.translate((w - 4.0) - (cx + bw * 0.5), 0.0)
+
+                rect = QRectF(-bw * 0.5, -bh * 0.5, bw, bh)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(60, 28, 44, int(a_u8 * 0.18)))
+                painter.drawRoundedRect(rect.translated(0.0, 2.0), rad, rad)
+                painter.setBrush(QColor(255, 250, 252, int(a_u8 * 0.96)))
+                painter.setPen(QPen(QColor(r, g, b, int(a_u8 * 0.55)), 1.3))
+                painter.drawRoundedRect(rect, rad, rad)
+                painter.setPen(QColor(r, g, b, a_u8))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, p.text)
+
+            painter.restore()
+
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        # Imperceptible alpha=1 hit-catch pad while petting so Windows layered-window
+        # hit-testing never falls through transparent hair/ear gaps and flickers back to arrow!
+        if (self._pet_hovering or self._pet_active) and self.settings.get("enable_petting", True):
+            w_f, h_f = float(self.width()), float(self.height())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 1))
+            if self._state == "offwork_sleep":
+                painter.drawRoundedRect(QRectF(w_f * 0.12, h_f * 0.14, w_f * 0.76, h_f * 0.70), 24.0, 24.0)
+            else:
+                painter.drawRoundedRect(QRectF(w_f * 0.18, h_f * 0.01, w_f * 0.64, h_f * 0.50), 24.0, 24.0)
 
         if self._shake_timer > 0.0:
             u = 1.0 - (self._shake_timer / 0.13)
@@ -1255,6 +1898,20 @@ class VideoPetWidget(QWidget):
 
         target = self.rect()
         pms, arrs, idx = self._current_clip_and_index()
+
+        # Desk-anchored squash & gentle cursor-following lean (keeps keyboard locked flat on desk!)
+        painter.save()
+        if abs(self._pet_squish) > 0.002 or abs(self._pet_lean) > 0.002:
+            w_f, h_f = float(self.width()), float(self.height())
+            pivot_x = w_f * 0.49
+            pivot_y = h_f * 0.86
+            sx = 1.0 + self._pet_squish * 0.036
+            sy = 1.0 - self._pet_squish * 0.064
+            shear_x = -self._pet_lean * 0.055
+            painter.translate(pivot_x, pivot_y)
+            painter.shear(shear_x, 0.0)
+            painter.scale(sx, sy)
+            painter.translate(-pivot_x, -pivot_y)
 
         if self._prev_arr is not None and self._seam_t < 0.995:
             if self._prev_arr.shape == arrs[idx].shape:
@@ -1267,7 +1924,11 @@ class VideoPetWidget(QWidget):
         else:
             painter.drawPixmap(target, pms[idx])
 
+        self._draw_pet_blush(painter)
+        painter.restore()
+
         self._draw_key_bubbles(painter)
+        self._draw_pet_particles(painter)
         if self._state == "offwork_sleep":
             self._draw_sleep_zzz(painter)
 
@@ -1297,7 +1958,26 @@ class VideoPetWidget(QWidget):
             painter.drawText(QPoint(0, 0), ch)
             painter.restore()
 
+    def leaveEvent(self, event) -> None:
+        # Don't flash arrow if cursor merely brushed a transparent gap inside the head zone
+        w = max(1.0, float(self.width()))
+        h = max(1.0, float(self.height()))
+        local = self.mapFromGlobal(QCursor.pos())
+        nx = local.x() / w
+        ny = local.y() / h
+        sleeping = self._offwork_mode and (self._state == "offwork_sleep")
+        in_box = (
+            (0.14 <= nx <= 0.86 and 0.16 <= ny <= 0.82)
+            if sleeping
+            else (0.20 <= nx <= 0.80 and 0.02 <= ny <= 0.50)
+        )
+        if not in_box:
+            self._pet_hovering = False
+            self._set_pet_cursor("default")
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event) -> None:
+        self._set_pet_cursor("default")
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_pos = event.globalPosition().toPoint()
             self._drag_pos = self._press_pos - self.frameGeometry().topLeft()
